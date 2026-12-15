@@ -597,6 +597,26 @@ _KIMI_TOOL_PARAMETER_RE = re.compile(
     r"<parameter(?:\s+[^>]*)?>\s*(?P<body>[\s\S]*?)\s*</parameter>",
     flags=re.IGNORECASE,
 )
+_KIMI_NATIVE_TOOL_BLOCK_RE = re.compile(
+    r"<\|tool_call_begin\|>\s*(?P<identity>[\s\S]*?)\s*"
+    r"<\|tool_call_argument_begin\|>\s*(?P<arguments>[\s\S]*?)\s*"
+    r"<\|tool_call_end\|>",
+    flags=re.IGNORECASE,
+)
+_KIMI_NATIVE_TOOL_SECTION_RE = re.compile(
+    r"<\|tool_calls_section_begin\|>[\s\S]*?"
+    r"<\|tool_calls_section_end\|>",
+    flags=re.IGNORECASE,
+)
+_KIMI_NATIVE_TOOL_MARKER_RE = re.compile(
+    r"<\|(?:tool_calls_section_begin|tool_calls_section_end|"
+    r"tool_call_begin|tool_call_argument_begin|tool_call_end)\|>",
+    flags=re.IGNORECASE,
+)
+_KIMI_NATIVE_TOOL_INCOMPLETE_START_RE = re.compile(
+    r"<\|(?:tool_calls_section_begin|tool_call_begin)\|>",
+    flags=re.IGNORECASE,
+)
 
 # Some context-compaction paths escape the internal tool protocol one or more
 # times before replaying it as assistant text. A projection that ignores those
@@ -1161,7 +1181,9 @@ def _is_placeholder_tool_id(value: str) -> bool:
     return text.lower() in _PLACEHOLDER_TOOL_IDS
 
 
-def normalize_tool_call(raw: Any, index: int = 0, fallback_name: str = "") -> Optional[dict]:
+def normalize_tool_call(
+    raw: Any, index: int = 0, fallback_name: str = "", *, fragment: bool = False
+) -> dict | None:
     """Normalize Trae/native/text tool-call shapes to an OpenAI call object.
 
     This function only serializes a request for the API client. It never executes
@@ -1211,7 +1233,7 @@ def normalize_tool_call(raw: Any, index: int = 0, fallback_name: str = "") -> Op
         or _string_or_empty(raw.get("server_name"))
         or _string_or_empty(fallback_name)
     )
-    if not name and not raw_id and not isinstance(raw.get("index"), int):
+    if not fragment and not name and not raw_id and not isinstance(raw.get("index"), int):
         return None
     if name.lower() in {"finish", "done", "final"}:
         return None
@@ -1229,7 +1251,7 @@ def normalize_tool_call(raw: Any, index: int = 0, fallback_name: str = "") -> Op
             break
     # A tool-call record may put the actual fields at the top level. Remove
     # protocol metadata before treating that record as arguments.
-    if arguments is missing and native_function:
+    if arguments is missing and (native_function or (fragment and function is not raw)):
         arguments = ""
     elif arguments is missing:
         arguments = {
@@ -1246,7 +1268,17 @@ def normalize_tool_call(raw: Any, index: int = 0, fallback_name: str = "") -> Op
                 "_correlation_key", "_upstream_tool_call_id",
             }
         }
-    arguments_text = _stringify_tool_arguments(arguments)
+        if fragment and not arguments:
+            arguments = ""
+    if (
+        fragment
+        and not name
+        and not raw_id
+        and type(raw.get("index")) is not int
+        and (arguments is None or arguments == "")
+    ):
+        return None
+    arguments_text = "" if fragment and arguments is None else _stringify_tool_arguments(arguments)
     identity_index = raw.get("index")
     if not isinstance(identity_index, int):
         identity_index = index
@@ -1303,6 +1335,8 @@ def normalize_tool_call(raw: Any, index: int = 0, fallback_name: str = "") -> Op
     arguments_mode = raw.get("_arguments_mode")
     if arguments_mode in {"delta", "snapshot"}:
         result["_arguments_mode"] = arguments_mode
+    elif fragment and isinstance(arguments, dict):
+        result["_arguments_mode"] = "snapshot"
     elif native_function and isinstance(arguments, str):
         # SOLO function_call arguments are true fragments, unlike the
         # OpenAI/CLI cumulative function snapshots handled by the same relay.
@@ -1916,6 +1950,46 @@ def _inside_unclosed_text_tool_block(text: str, index: int) -> bool:
     return False
 
 
+def _parse_kimi_native_tool_call(
+    match: re.Match[str], index: int
+) -> Optional[dict]:
+    """Parse Kimi's native special-token tool-call envelope.
+
+    K3 can emit ``functions.name:0`` followed by a JSON argument object even
+    when the request uses the text tool protocol. The colon suffix is the
+    upstream call ordinal, not a stable client-facing tool id.
+    """
+
+    identity = match.group("identity").strip()
+    if identity.casefold().startswith("functions."):
+        identity = identity[len("functions.") :].strip()
+    identity = re.sub(r":\d+\s*$", "", identity).strip()
+    if not identity:
+        return None
+
+    raw_arguments = match.group("arguments").strip()
+    if not raw_arguments:
+        arguments = "{}"
+    else:
+        try:
+            json.loads(raw_arguments)
+            arguments = raw_arguments
+        except (TypeError, ValueError):
+            candidates = _tool_json_candidates(raw_arguments)
+            if not candidates:
+                return None
+            arguments = json.dumps(
+                candidates[0],
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=_json_default,
+            )
+    return normalize_tool_call(
+        {"name": identity, "arguments": arguments},
+        index=index,
+    )
+
+
 def extract_text_tool_calls(content: Any) -> list[dict]:
     """Extract tool calls encoded in Trae's text/XML fallback formats."""
     text = _strip_internal_wait_residue(_content_to_text(content))
@@ -1985,6 +2059,14 @@ def extract_text_tool_calls(content: Any) -> list[dict]:
         if call:
             calls.append(call)
             occupied.append((match.start(), match.end()))
+    for match in _KIMI_NATIVE_TOOL_BLOCK_RE.finditer(text):
+        call = _parse_kimi_native_tool_call(match, len(calls))
+        # Even an invalid native block is protocol residue. Reserve its full
+        # span so its argument JSON cannot be mistaken for a fresh call by the
+        # generic mixed-text fallback below.
+        occupied.append((match.start(), match.end()))
+        if call:
+            calls.append(call)
 
     for match in _SELF_CLOSING_TOOL_BLOCK_RE.finditer(text):
         attr_name, attr_fields = _tool_attribute_values(match.group("attrs") or "")
@@ -2091,34 +2173,45 @@ def _rekeyed_tool_call_id(call: Mapping[str, Any], taken: Mapping[str, Any]) -> 
     )
 
 
-def _iter_native_tool_calls(result: dict) -> list[dict]:
-    candidates: list[Any] = []
+def _native_tool_groups(container: dict):
     for key in (
-        "tool_calls", "tool_call", "function_call", "tool_call_info", "toolCallInfo"
+        "tool_calls",
+        "tool_call",
+        "function_call",
+        "functionCall",
+        "tool_call_info",
+        "toolCallInfo",
     ):
-        value = result.get(key)
-        if isinstance(value, list):
-            candidates.extend(value)
+        value = container.get(key)
+        if isinstance(value, list) and value:
+            yield value
         elif isinstance(value, dict):
-            candidates.append(value)
+            yield [value]
+
+
+def _iter_native_tool_calls(result: dict, *, fragments: bool = False) -> list[dict]:
     message = result.get("message")
+    groups = list(_native_tool_groups(result))
+    if fragments and isinstance(result.get("delta"), dict):
+        groups.extend(_native_tool_groups(result["delta"]))
     if isinstance(message, dict):
-        for key in (
-            "tool_calls", "tool_call", "function_call", "tool_call_info",
-            "toolCallInfo",
-        ):
-            value = message.get(key)
-            if isinstance(value, list):
-                candidates.extend(value)
-            elif isinstance(value, dict):
-                candidates.append(value)
+        groups.extend(_native_tool_groups(message))
         content = message.get("content")
         if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") in {
-                    "tool_use", "tool_call", "function_call", "function",
-                }:
-                    candidates.append(block)
+            blocks = [
+                block
+                for block in content
+                if isinstance(block, dict)
+                and block.get("type")
+                in {
+                    "tool_use",
+                    "tool_call",
+                    "function_call",
+                    "function",
+                }
+            ]
+            if blocks:
+                groups.append(blocks)
 
     # Trae CLI often wraps the final assistant message in agent_states.
     states = result.get("agent_states")
@@ -2128,7 +2221,10 @@ def _iter_native_tool_calls(result: dict) -> list[dict]:
     if isinstance(message, dict):
         visible_message_text = strip_tool_call_blocks(message.get("content")).strip()
     use_agent_states = not visible_message_text or finish_reason in {
-        "tool_calls", "tool-calls", "function_call", "tool_use",
+        "tool_calls",
+        "tool-calls",
+        "function_call",
+        "tool_use",
     }
     if use_agent_states and isinstance(states, list):
         for state in reversed(states):
@@ -2140,10 +2236,10 @@ def _iter_native_tool_calls(result: dict) -> list[dict]:
             for message in reversed(messages):
                 if isinstance(message, dict) and message.get("role") == "assistant":
                     value = message.get("tool_calls")
-                    if isinstance(value, list):
-                        candidates.extend(value)
+                    if isinstance(value, list) and value:
+                        groups.append(value)
                     break
-            if candidates:
+            if groups:
                 break
 
     event_session_id = ""
@@ -2159,26 +2255,49 @@ def _iter_native_tool_calls(result: dict) -> list[dict]:
             plan_item_id = str(value)
             break
     if not plan_item_id and (
-        "tool_call_info" in result
-        or "toolCallInfo" in result
-        or "thought" in result
+        "tool_call_info" in result or "toolCallInfo" in result or "thought" in result
     ):
         value = result.get("id")
         if value not in (None, ""):
             plan_item_id = str(value)
 
     calls: list[dict] = []
-    for index, candidate in enumerate(candidates):
-        if isinstance(candidate, Mapping) and (event_session_id or plan_item_id):
-            candidate = dict(candidate)
-            if event_session_id:
-                candidate.setdefault("_event_session_id", event_session_id)
-            if plan_item_id:
-                candidate.setdefault("_plan_item_id", plan_item_id)
-        call = normalize_tool_call(candidate, index=index)
-        if call:
+    previous_groups = set()
+    index = 0
+    for group in groups:
+        current_group = set()
+        for candidate in group:
+            if isinstance(candidate, Mapping) and (event_session_id or plan_item_id):
+                candidate = dict(candidate)
+                if event_session_id:
+                    candidate.setdefault("_event_session_id", event_session_id)
+                if plan_item_id:
+                    candidate.setdefault("_plan_item_id", plan_item_id)
+            call = normalize_tool_call(candidate, index=index, fragment=fragments)
+            index += 1
+            if not call:
+                continue
+            if fragments and len(groups) > 1:
+                # The same bytes sometimes appear both at the root and under
+                # message/delta. Repeats *inside* a wire array are real pieces.
+                identity = (
+                    call.get("_event_session_id"),
+                    call.get("_plan_item_id"),
+                    call.get("_upstream_tool_call_id") or call.get("index"),
+                    call["function"]["name"],
+                    call["function"]["arguments"],
+                )
+                if identity in previous_groups:
+                    continue
+                current_group.add(identity)
             calls.append(call)
+        previous_groups.update(current_group)
     return calls
+
+
+def extract_native_tool_fragments(result: dict) -> list[dict]:
+    """Return IDE tool records in wire order, without per-frame deduplication."""
+    return _iter_native_tool_calls(result, fragments=True)
 
 
 def extract_tool_calls(result: Any) -> list[dict]:
@@ -2201,6 +2320,12 @@ def strip_tool_call_blocks(content: Any) -> str:
     if not text:
         return ""
     text = _strip_internal_wait_residue(text)
+    text = _KIMI_NATIVE_TOOL_SECTION_RE.sub("", text)
+    text = _KIMI_NATIVE_TOOL_BLOCK_RE.sub("", text)
+    incomplete_native = _KIMI_NATIVE_TOOL_INCOMPLETE_START_RE.search(text)
+    if incomplete_native is not None:
+        text = text[: incomplete_native.start()]
+    text = _KIMI_NATIVE_TOOL_MARKER_RE.sub("", text)
     text = _TEXT_TOOL_BLOCK_RE.sub("", text)
     text = _NAMED_TOOL_BLOCK_RE.sub("", text)
     text = _SELF_CLOSING_TOOL_BLOCK_RE.sub("", text)
